@@ -14,6 +14,13 @@
 	import { listDogGroups, saveDogGroup, deleteDogGroup } from '$lib/data/dogGroups';
 	import type { DogGroup } from '$lib/types';
 	import { adoptionStays, turnaroundByMonth, turnaroundWindows } from '$lib/utils/adoptionTurnaround';
+	import {
+		adoptionPatterns,
+		adoptionsFromReturns,
+		mergeAdoptions,
+		type AdoptionRecord,
+		type PatternRow
+	} from '$lib/utils/adoptionPatterns';
 
 	type EditableUser = UserProfile & {
 		draftDisplayName: string;
@@ -190,6 +197,49 @@
 	$: stays = adoptionStays(allDogs);
 	$: turnaround = turnaroundWindows(stays);
 	$: turnaroundMonths = turnaroundByMonth(stays);
+
+	// Adoption patterns: every dog adoption in ASM, read when the Stats tab first opens.
+	let asmAdoptions: AdoptionRecord[] | null = null;
+	let adoptionsLoading = false;
+	let adoptionsError = '';
+	let patternRange = 'all';
+
+	async function loadAdoptionHistory() {
+		adoptionsLoading = true;
+		adoptionsError = '';
+		try {
+			const token = await $authUser?.getIdToken();
+			const res = await fetch('/api/asm/adoption-history', { headers: { authorization: `Bearer ${token}` } });
+			if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+			asmAdoptions = (await res.json()) as AdoptionRecord[];
+		} catch (e) {
+			adoptionsError = e instanceof Error ? e.message : String(e);
+		} finally {
+			adoptionsLoading = false;
+		}
+	}
+
+	$: if (tab === 'stats' && isAdmin && $authUser && asmAdoptions === null && !adoptionsLoading && !adoptionsError) {
+		void loadAdoptionHistory();
+	}
+
+	function rangeStart(range: string): string | null {
+		if (range === 'all') return null;
+		const d = new Date();
+		d.setFullYear(d.getFullYear() - Number(range));
+		return d.toISOString().slice(0, 10);
+	}
+
+	$: allAdoptions = asmAdoptions ? mergeAdoptions(asmAdoptions, adoptionsFromReturns(allDogs)) : [];
+	$: patterns = asmAdoptions ? adoptionPatterns(allAdoptions, rangeStart(patternRange)) : null;
+	$: maxOf = (rows: PatternRow[], key: 'count' | 'perYear' = 'count') =>
+		Math.max(1e-9, ...rows.map((r) => r[key] ?? 0));
+	const pct = (n: number) => `${Math.round(n * 100)}%`;
+	const vsAvg = (i: number | undefined) => {
+		if (i === undefined || !Number.isFinite(i)) return '';
+		const d = Math.round((i - 1) * 100);
+		return d === 0 ? 'average' : `${d > 0 ? '+' : ''}${d}% vs avg`;
+	};
 
 	function formatDays(days: number | null) {
 		if (days === null) return '—';
@@ -933,6 +983,93 @@
 							</tbody>
 						</table>
 					</details>
+				{/if}
+			</section>
+
+			<section class="admin-card panel-sky">
+				<div class="card-header">
+					<div>
+						<p class="section-kicker">Stats</p>
+						<h3 class="section-title">Adoption patterns</h3>
+						<p class="section-copy">When dogs get adopted, and which ones.</p>
+						<details class="how-it-works"><summary>How it works</summary><p>Every dog adoption in ASM, read live when this tab opens. ASM's adopted list only shows a dog's latest movement, so adoptions that were later returned are added back from the return history the app already read. Time of year averages over whole calendar years only, so this year and ASM's first year don't skew it. Counts by breed, weight and age show who got adopted, not who's more likely to be, since that also depends on who came in; "median stay" (days from the dog's latest intake to adoption) is the better read on which dogs go faster. Weight is the dog's latest weight in ASM, not its weight that day. Breed is whatever was typed at intake, first breed listed.</p></details>
+					</div>
+					<select class="group-input pattern-range" bind:value={patternRange} aria-label="Range">
+						<option value="all">All years</option>
+						<option value="5">Last 5 years</option>
+						<option value="3">Last 3 years</option>
+						<option value="1">Last 12 months</option>
+					</select>
+				</div>
+
+				{#if adoptionsError}
+					<p class="error-note">Couldn't read ASM: {adoptionsError} <button class="action-btn" type="button" on:click={loadAdoptionHistory}>Retry</button></p>
+				{:else if !patterns}
+					<p class="empty-note">Reading adoptions from ASM…</p>
+				{:else if patterns.total === 0}
+					<p class="empty-note">No adoptions in this range.</p>
+				{:else}
+					<p class="status-meta">
+						{patterns.total} adoptions, {formatDate(patterns.from)} – {formatDate(patterns.to)}.
+						Time of year averages {patterns.years[0]}{patterns.years.length > 1 ? `–${patterns.years[patterns.years.length - 1]}` : ''}.
+					</p>
+
+					<h4 class="pattern-heading">Time of year</h4>
+					<div class="stat-tiles">
+						{#each patterns.seasons as s (s.label)}
+							<div class="stat-tile">
+								<p class="stat-label">{s.label}</p>
+								<p class="stat-value">{pct(s.share)}</p>
+								<p class="stat-sub">{Math.round(s.perYear ?? 0)}/yr · {vsAvg(s.index)}</p>
+							</div>
+						{/each}
+					</div>
+					<div class="bar-list">
+						{#each patterns.months as m (m.label)}
+							<div class="bar-row">
+								<span class="bar-label">{m.label}</span>
+								<span class="bar-track"><span class="bar-fill" style={`width:${((m.perYear ?? 0) / maxOf(patterns.months, 'perYear')) * 100}%`}></span></span>
+								<span class="bar-value">{(m.perYear ?? 0).toFixed(1)}/yr · {vsAvg(m.index)}</span>
+							</div>
+						{/each}
+					</div>
+
+					<h4 class="pattern-heading">Day of week</h4>
+					<div class="bar-list">
+						{#each patterns.weekdays as w (w.label)}
+							<div class="bar-row">
+								<span class="bar-label">{w.label}</span>
+								<span class="bar-track"><span class="bar-fill" style={`width:${(w.count / maxOf(patterns.weekdays)) * 100}%`}></span></span>
+								<span class="bar-value">{pct(w.share)} · {w.count}</span>
+							</div>
+						{/each}
+					</div>
+
+					{#each [
+						{ title: 'Breed', rows: patterns.breeds, note: `${pct(patterns.mixedShare)} marked mixed or with a second breed.` },
+						{ title: 'Weight', rows: patterns.weights, note: patterns.missingWeight ? `${patterns.missingWeight} with no weight in ASM.` : '' },
+						{ title: 'Age at adoption', rows: patterns.ages, note: patterns.missingAge ? `${patterns.missingAge} with no birth date in ASM.` : '' },
+						{ title: 'Sex', rows: patterns.sexes, note: '' },
+						{ title: 'Size (ASM)', rows: patterns.sizes, note: '' }
+					] as g (g.title)}
+						<h4 class="pattern-heading">{g.title}</h4>
+						<table class="stat-table">
+							<thead>
+								<tr><th scope="col">{g.title}</th><th scope="col">Adoptions</th><th scope="col">Share</th><th scope="col">Median stay</th></tr>
+							</thead>
+							<tbody>
+								{#each g.rows as r (r.label)}
+									<tr>
+										<th scope="row">{r.label}</th>
+										<td>{r.count}</td>
+										<td>{pct(r.share)}</td>
+										<td>{formatDays(r.medianDays ?? null)}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+						{#if g.note}<p class="status-meta">{g.note}</p>{/if}
+					{/each}
 				{/if}
 			</section>
 		</div>
@@ -1806,6 +1943,53 @@
 		font-weight: 700;
 		color: var(--ink-main);
 		font-variant-numeric: tabular-nums;
+	}
+
+	.pattern-heading {
+		margin: 1.2rem 0 0.4rem;
+		font-family: var(--font-ui);
+		font-size: 0.95rem;
+		color: var(--ink-main);
+	}
+
+	.pattern-range {
+		width: auto;
+		flex: 0 0 auto;
+	}
+
+	.bar-list {
+		display: grid;
+		gap: 0.3rem;
+		margin-top: 0.6rem;
+		font-family: var(--font-ui);
+		font-size: 0.84rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.bar-row {
+		display: grid;
+		grid-template-columns: 2.4rem 1fr 8.5rem;
+		align-items: center;
+		gap: 0.5rem;
+	}
+
+	.bar-track {
+		height: 0.7rem;
+		border-radius: 0.35rem;
+		background: #e3ebf3;
+		overflow: hidden;
+	}
+
+	.bar-fill {
+		display: block;
+		height: 100%;
+		border-radius: 0.35rem;
+		background: var(--marker-blue);
+	}
+
+	.bar-value {
+		color: #526b81;
+		text-align: right;
 	}
 
 	.stat-months {
