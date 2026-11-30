@@ -1,4 +1,5 @@
 import { env } from '$env/dynamic/private';
+import { getAdminDb } from '$lib/firebase/admin';
 import { toAdoptionRecord, type AdoptionRecord } from '$lib/utils/adoptionPatterns';
 
 /**
@@ -7,8 +8,9 @@ import { toAdoptionRecord, type AdoptionRecord } from '$lib/utils/adoptionPatter
  * it gets split in half and read again.
  */
 const ASM_ROW_CAP = 1000;
-/** No adoptions before this in ASM are expected; empty years cost one quick request. */
-const FIRST_YEAR = 2005;
+/** A whole past year is kept this long, so opening the Stats tab doesn't re-ask ASM. */
+const YEAR_CACHE_MS = 30 * 86_400_000;
+const CACHE_COLLECTION = 'syncState';
 
 const dogSpeciesId = () => Number(env.ASM_DOG_SPECIES_ID) || 1;
 
@@ -18,52 +20,35 @@ function serviceBase() {
 	return `${ASM_URL}/asmservice?account=${encodeURIComponent(ASM_ACCOUNT)}&username=${encodeURIComponent(ASM_USER)}&password=${encodeURIComponent(ASM_PASS)}`;
 }
 
+const DAY_MS = 86_400_000;
+const parseIso = (s: string) => new Date(`${s}T00:00:00Z`);
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
-async function fetchRange(base: string, from: Date, to: Date): Promise<Record<string, unknown>[]> {
-	const res = await fetch(`${base}&method=json_adopted_animals&sensitive=1&fromdate=${iso(from)}&todate=${iso(to)}`);
+async function fetchRange(base: string, from: string, to: string): Promise<Record<string, unknown>[]> {
+	const res = await fetch(`${base}&method=json_adopted_animals&sensitive=1&fromdate=${from}&todate=${to}`);
 	const text = await res.text();
-	if (!res.ok) throw new Error(`ASM adopted animals ${iso(from)}–${iso(to)}: ${res.status} ${text.slice(0, 160)}`);
+	if (!res.ok) throw new Error(`ASM adopted animals ${from}–${to}: ${res.status} ${text.slice(0, 160)}`);
 	let body: unknown;
 	try {
 		body = JSON.parse(text);
 	} catch {
-		throw new Error(`ASM adopted animals ${iso(from)}–${iso(to)}: ${text.slice(0, 160)}`);
+		throw new Error(`ASM adopted animals ${from}–${to}: ${text.slice(0, 160)}`);
 	}
 	if (!Array.isArray(body)) return [];
 	const rows = body as Record<string, unknown>[];
-	const days = Math.round((to.getTime() - from.getTime()) / 86_400_000);
+	const days = Math.round((parseIso(to).getTime() - parseIso(from).getTime()) / DAY_MS);
 	if (rows.length >= ASM_ROW_CAP && days > 1) {
-		const mid = new Date(from.getTime() + Math.floor(days / 2) * 86_400_000);
-		const after = new Date(mid.getTime() + 86_400_000);
-		const [a, b] = await Promise.all([fetchRange(base, from, mid), fetchRange(base, after, to)]);
+		const mid = new Date(parseIso(from).getTime() + Math.floor(days / 2) * DAY_MS);
+		const [a, b] = await Promise.all([
+			fetchRange(base, from, iso(mid)),
+			fetchRange(base, iso(new Date(mid.getTime() + DAY_MS)), to)
+		]);
 		return [...a, ...b];
 	}
 	return rows;
 }
 
-/**
- * Every dog adoption ASM still lists as the dog's current movement, one year at a time.
- * A dog adopted and later returned (or that died after adoption) isn't in this feed: ASM
- * only looks at each animal's latest movement. The Admin page adds those back from the
- * returns the app already read.
- */
-export async function fetchAsmAdoptionHistory(now = new Date()): Promise<AdoptionRecord[]> {
-	const base = serviceBase();
-	if (!base) throw new Error('ASM credentials not configured');
-
-	const ranges: [Date, Date][] = [];
-	for (let y = FIRST_YEAR; y <= now.getUTCFullYear(); y++) {
-		ranges.push([new Date(Date.UTC(y, 0, 1)), new Date(Date.UTC(y, 11, 31))]);
-	}
-
-	const rows: Record<string, unknown>[] = [];
-	// A few at a time: ASM is one shared server.
-	for (let i = 0; i < ranges.length; i += 4) {
-		const batch = await Promise.all(ranges.slice(i, i + 4).map(([f, t]) => fetchRange(base, f, t)));
-		for (const r of batch) rows.push(...r);
-	}
-
+function toRecords(rows: Record<string, unknown>[]): AdoptionRecord[] {
 	const species = dogSpeciesId();
 	const seen = new Set<string>();
 	const out: AdoptionRecord[] = [];
@@ -78,4 +63,35 @@ export async function fetchAsmAdoptionHistory(now = new Date()): Promise<Adoptio
 		out.push(rec);
 	}
 	return out.sort((a, b) => a.adoptedOn.localeCompare(b.adoptedOn));
+}
+
+/** A whole calendar year that's already over: safe to keep for a while. */
+function cacheableYear(from: string, to: string, now: Date): number | null {
+	const y = Number(from.slice(0, 4));
+	return from === `${y}-01-01` && to === `${y}-12-31` && y < now.getFullYear() ? y : null;
+}
+
+/**
+ * Dog adoptions in ASM between two dates (YYYY-MM-DD, inclusive). One call reads one
+ * range so it fits inside Vercel's 60s; the Admin page asks year by year (and splits a
+ * year that times out). A dog adopted and later returned (or that died after adoption)
+ * isn't in this feed: ASM only looks at each animal's latest movement. The Admin page
+ * adds those back from the returns the app already read.
+ */
+export async function fetchAsmAdoptions(from: string, to: string, now = new Date()): Promise<AdoptionRecord[]> {
+	const base = serviceBase();
+	if (!base) throw new Error('ASM credentials not configured');
+
+	const year = cacheableYear(from, to, now);
+	const cacheDoc = year ? getAdminDb().collection(CACHE_COLLECTION).doc(`adoptionHistory-${year}`) : null;
+	if (cacheDoc) {
+		const hit = (await cacheDoc.get()).data();
+		if (hit && typeof hit.readAt === 'number' && now.getTime() - hit.readAt < YEAR_CACHE_MS && Array.isArray(hit.records)) {
+			return hit.records as AdoptionRecord[];
+		}
+	}
+
+	const records = toRecords(await fetchRange(base, from, to));
+	if (cacheDoc) await cacheDoc.set({ readAt: now.getTime(), records }).catch((e) => console.error('adoption cache write failed', e));
+	return records;
 }
