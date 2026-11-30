@@ -5,6 +5,8 @@ import {
 	ageBucket,
 	mergeAdoptions,
 	primaryBreed,
+	RangeTooSlowError,
+	readAdoptionYears,
 	toAdoptionRecord,
 	weightBucket,
 	type AdoptionRecord
@@ -115,5 +117,41 @@ describe('returns', () => {
 		expect(fromReturns[0]).toMatchObject({ adoptedOn: '2024-01-10', sex: 'Female', source: 'return' });
 		const merged = mergeAdoptions([rec('2024-01-10', { asmId: 5 }), rec('2024-03-01', { asmId: 5 })], fromReturns);
 		expect(merged).toHaveLength(2);
+	});
+});
+
+describe('readAdoptionYears', () => {
+	const now = new Date(2026, 10, 30);
+	it('reads newest first and stops after two empty years', async () => {
+		const asked: string[] = [];
+		const out = await readAdoptionYears(async (from, to) => {
+			asked.push(`${from}..${to}`);
+			const y = Number(from.slice(0, 4));
+			return y >= 2022 ? [rec(`${y}-05-01`)] : [];
+		}, undefined, now, 2005, 3);
+		expect(out.map((r) => r.adoptedOn)).toEqual(['2022-05-01', '2023-05-01', '2024-05-01', '2025-05-01', '2026-05-01']);
+		expect(asked).toContain('2026-01-01..2026-12-31');
+		expect(asked.some((a) => a.startsWith('2017'))).toBe(false);
+	});
+	it('splits a slow year down to months', async () => {
+		const asked: string[] = [];
+		const out = await readAdoptionYears(async (from, to) => {
+			asked.push(`${from}..${to}`);
+			if (from.startsWith('2026') && from.slice(5, 7) !== to.slice(5, 7) && from === '2026-01-01' && to !== '2026-03-31') {
+				throw new RangeTooSlowError('slow');
+			}
+			return from.startsWith('2026') ? [rec(from)] : [];
+		}, undefined, now, 2024, 3);
+		expect(asked).toContain('2026-01-01..2026-06-30');
+		expect(asked).toContain('2026-01-01..2026-03-31');
+		expect(asked).toContain('2026-07-01..2026-12-31');
+		expect(out.length).toBe(3);
+	});
+	it('passes other errors through', async () => {
+		await expect(
+			readAdoptionYears(async () => {
+				throw new Error('403 nope');
+			}, undefined, now)
+		).rejects.toThrow('403 nope');
 	});
 });

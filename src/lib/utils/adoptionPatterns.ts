@@ -292,3 +292,58 @@ export function adoptionPatterns(all: AdoptionRecord[], since: string | null, no
 		missingAge: records.filter((r) => ageBucket(r) === 'Unknown').length
 	};
 }
+
+/** Thrown by a range reader when the range was too slow and should be read in parts. */
+export class RangeTooSlowError extends Error {}
+
+const pad = (n: number) => String(n).padStart(2, '0');
+const lastDay = (y: number, m: number) => new Date(y, m, 0).getDate();
+
+/** Halves of a month range within one year: [Jan–Dec] → [Jan–Jun], [Jul–Dec]; a single month can't split. */
+function splitMonths(y: number, m1: number, m2: number): [number, number][] {
+	if (m1 === m2) return [];
+	const mid = Math.floor((m1 + m2) / 2);
+	return [
+		[m1, mid],
+		[mid + 1, m2]
+	];
+}
+
+/**
+ * Reads every year of adoptions, newest first, a few years at a time, each year in its own
+ * request so none runs into the server's time limit. A year that's too slow is read in
+ * halves, then quarters, down to single months. Stops after two empty years in a row
+ * (before ASM has data), or at `firstYear`.
+ */
+export async function readAdoptionYears(
+	readRange: (from: string, to: string) => Promise<AdoptionRecord[]>,
+	onYear: (year: number, soFar: number) => void = () => {},
+	now = new Date(),
+	firstYear = 2005,
+	parallel = 3
+): Promise<AdoptionRecord[]> {
+	async function readMonths(y: number, m1: number, m2: number): Promise<AdoptionRecord[]> {
+		try {
+			return await readRange(`${y}-${pad(m1)}-01`, `${y}-${pad(m2)}-${pad(lastDay(y, m2))}`);
+		} catch (e) {
+			const parts = splitMonths(y, m1, m2);
+			if (!(e instanceof RangeTooSlowError) || parts.length === 0) throw e;
+			const out: AdoptionRecord[] = [];
+			for (const [a, b] of parts) out.push(...(await readMonths(y, a, b)));
+			return out;
+		}
+	}
+
+	const all: AdoptionRecord[] = [];
+	let emptyRun = 0;
+	for (let top = now.getFullYear(); top >= firstYear && emptyRun < 2; top -= parallel) {
+		const years = Array.from({ length: parallel }, (_, i) => top - i).filter((y) => y >= firstYear);
+		const results = await Promise.all(years.map((y) => readMonths(y, 1, 12)));
+		years.forEach((y, i) => {
+			all.push(...results[i]);
+			if (emptyRun < 2) emptyRun = results[i].length === 0 ? emptyRun + 1 : 0;
+			onYear(y, all.length);
+		});
+	}
+	return all.sort((a, b) => a.adoptedOn.localeCompare(b.adoptedOn));
+}

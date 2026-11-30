@@ -18,6 +18,8 @@
 		adoptionPatterns,
 		adoptionsFromReturns,
 		mergeAdoptions,
+		RangeTooSlowError,
+		readAdoptionYears,
 		type AdoptionRecord,
 		type PatternRow
 	} from '$lib/utils/adoptionPatterns';
@@ -204,14 +206,37 @@
 	let adoptionsError = '';
 	let patternRange = 'all';
 
+	let adoptionsProgress = '';
+
+	/** One range from the server; a timeout means "read it in smaller parts". */
+	async function readAdoptionRange(from: string, to: string): Promise<AdoptionRecord[]> {
+		const token = await $authUser?.getIdToken();
+		const ctrl = new AbortController();
+		const timer = setTimeout(() => ctrl.abort(), 65_000);
+		try {
+			const res = await fetch(`/api/asm/adoption-history?from=${from}&to=${to}`, {
+				headers: { authorization: `Bearer ${token}` },
+				signal: ctrl.signal
+			});
+			if (res.status === 504) throw new RangeTooSlowError(`${from}–${to} timed out`);
+			if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+			return (await res.json()) as AdoptionRecord[];
+		} catch (e) {
+			if (e instanceof DOMException && e.name === 'AbortError') throw new RangeTooSlowError(`${from}–${to} timed out`);
+			throw e;
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
 	async function loadAdoptionHistory() {
 		adoptionsLoading = true;
 		adoptionsError = '';
+		adoptionsProgress = '';
 		try {
-			const token = await $authUser?.getIdToken();
-			const res = await fetch('/api/asm/adoption-history', { headers: { authorization: `Bearer ${token}` } });
-			if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
-			asmAdoptions = (await res.json()) as AdoptionRecord[];
+			asmAdoptions = await readAdoptionYears(readAdoptionRange, (year, soFar) => {
+				adoptionsProgress = `read back to ${year} · ${soFar} adoptions so far`;
+			});
 		} catch (e) {
 			adoptionsError = e instanceof Error ? e.message : String(e);
 		} finally {
@@ -231,7 +256,17 @@
 	}
 
 	$: allAdoptions = asmAdoptions ? mergeAdoptions(asmAdoptions, adoptionsFromReturns(allDogs)) : [];
-	$: patterns = asmAdoptions ? adoptionPatterns(allAdoptions, rangeStart(patternRange)) : null;
+	let patternsError = '';
+	function safePatterns(records: AdoptionRecord[], since: string | null) {
+		try {
+			patternsError = '';
+			return adoptionPatterns(records, since);
+		} catch (e) {
+			patternsError = e instanceof Error ? e.message : String(e);
+			return null;
+		}
+	}
+	$: patterns = asmAdoptions ? safePatterns(allAdoptions, rangeStart(patternRange)) : null;
 	$: maxOf = (rows: PatternRow[], key: 'count' | 'perYear' = 'count') =>
 		Math.max(1e-9, ...rows.map((r) => r[key] ?? 0));
 	const pct = (n: number) => `${Math.round(n * 100)}%`;
@@ -1004,8 +1039,10 @@
 
 				{#if adoptionsError}
 					<p class="error-note">Couldn't read ASM: {adoptionsError} <button class="action-btn" type="button" on:click={loadAdoptionHistory}>Retry</button></p>
+				{:else if patternsError}
+					<p class="error-note">Couldn't work out the stats: {patternsError}</p>
 				{:else if !patterns}
-					<p class="empty-note">Reading adoptions from ASM…</p>
+					<p class="empty-note">Reading adoptions from ASM… {adoptionsProgress}</p>
 				{:else if patterns.total === 0}
 					<p class="empty-note">No adoptions in this range.</p>
 				{:else}
