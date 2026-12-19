@@ -84,6 +84,9 @@ sw.addEventListener('fetch', (event) => {
 	if (request.method !== 'GET') return;
 	const url = new URL(request.url);
 	if (url.origin !== sw.location.origin || url.pathname.startsWith('/api/')) return;
+	// Firebase's sign-in pages, forwarded from this site (see vercel.json). Answering
+	// them with the cached app shell would break Google sign-in.
+	if (url.pathname.startsWith('/__/')) return;
 
 	if (request.mode === 'navigate') {
 		event.respondWith(

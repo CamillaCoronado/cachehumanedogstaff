@@ -13,11 +13,27 @@ function normalizeStorageBucket(value: string) {
 	return normalizeHostLikeValue(value).replace(/^gs:\/\//, '');
 }
 
+// Sites whose /__/auth/* and /__/firebase/* paths are forwarded to Firebase (see
+// vercel.json). On these, Google sign-in runs on the site's own address. With the
+// default firebaseapp.com address, browsers that keep each site's storage separate
+// (Safari, Firefox, newer Chrome) lose the result of a full-page sign-in, so the
+// page comes back to the sign-in screen as if nothing happened. The forwarding must
+// exist and the site's /__/auth/handler must be an allowed redirect address on the
+// Google sign-in client before a host goes in this list.
+const SAME_SITE_AUTH_HOSTS = ['cachehumanesociety.vercel.app'];
+
+function resolveAuthDomain() {
+	if (browser && SAME_SITE_AUTH_HOSTS.includes(window.location.hostname)) {
+		return window.location.host;
+	}
+	return normalizeHostLikeValue(
+		env.PUBLIC_FIREBASE_AUTH_DOMAIN ?? 'cachehumane-dogmanagement.firebaseapp.com'
+	);
+}
+
 const firebaseConfig = {
 	apiKey: env.PUBLIC_FIREBASE_API_KEY ?? 'AIzaSyBYBJpvxuZ1XZjym7cu_nWG2SR-e-lmAZM',
-	authDomain: normalizeHostLikeValue(
-		env.PUBLIC_FIREBASE_AUTH_DOMAIN ?? 'cachehumane-dogmanagement.firebaseapp.com'
-	),
+	authDomain: resolveAuthDomain(),
 	projectId: env.PUBLIC_FIREBASE_PROJECT_ID ?? 'cachehumane-dogmanagement',
 	storageBucket: normalizeStorageBucket(
 		env.PUBLIC_FIREBASE_STORAGE_BUCKET ?? 'cachehumane-dogmanagement.firebasestorage.app'
