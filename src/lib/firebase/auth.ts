@@ -1,5 +1,6 @@
 import {
 	GoogleAuthProvider,
+	getRedirectResult,
 	signInWithPopup,
 	signInWithRedirect,
 	signOut,
@@ -22,6 +23,15 @@ export async function signInWithGoogle(): Promise<UserCredential | null> {
 		}
 		throw error;
 	}
+}
+
+/**
+ * After a full-page Google sign-in, reports why it failed instead of quietly
+ * showing the sign-in screen again. Success is picked up by the auth listener.
+ */
+export async function checkRedirectSignIn(): Promise<void> {
+	if (!auth) return;
+	await getRedirectResult(auth);
 }
 
 export async function signOutUser() {

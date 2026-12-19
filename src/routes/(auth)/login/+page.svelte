@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { authReady, authUser, initAuthListener } from '$lib/stores/auth';
-	import { signInWithGoogle } from '$lib/firebase/auth';
+	import { checkRedirectSignIn, signInWithGoogle } from '$lib/firebase/auth';
 	import { firebaseEnabled } from '$lib/firebase/config';
 	import { getAuthErrorMessage } from '$lib/firebase/errors';
 
@@ -11,6 +11,9 @@
 
 	onMount(() => {
 		initAuthListener();
+		checkRedirectSignIn().catch((error) => {
+			errorMessage = getAuthErrorMessage(error, window.location.hostname);
+		});
 	});
 
 	$: if ($authReady && $authUser) {
